@@ -1,11 +1,13 @@
 """离线检查视频规格、画面异常与音频指标，并生成抽帧证据报告。
-退出码：0 表示无不通过项，1 表示存在不通过项，2 表示执行失败。
+退出码：0 表示无不通过项，1 表示存在不通过项，2 表示执行失败。批量取最高退出码。
 """
 
 import argparse
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
+import hashlib
+from itertools import count
 import json
 import math
 import os
@@ -15,24 +17,34 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
+from urllib.parse import quote
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
-PASS, WARN, FAIL = '通过', '警告', '不通过'
+PASS, WARN, FAIL, SKIP = '通过', '警告', '不通过', '不适用'
+RESULTS = ('无不通过项', '存在不通过项', '执行失败')
 NUMBER = r'-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[+-]?inf'
 THUMB_SIZE = 64
 FLASH_WINDOW = 0.12
 
+AUDIO_CHECK = '- [ ] **声音与同步**：连续试听开头、中段重拍与结尾，确认人声/配乐响度舒适、无爆音破音且音画卡点准确。\n'
 MANUAL = """### 通用人工复核清单（可按需勾选）
 
 - [ ] **画面与构图**：检查首帧起势与末帧收尾是否完整，无黑屏淡入、误裁切或画面比例变形。
 - [ ] **动态与瑕疵**：抽查高潮动作/切镜处是否存在明显穿模、闪烁、局部鬼影、压缩块或掉帧卡顿。
 - [ ] **色彩与曝光**：核对肤色与主体曝光是否正常，高光无断层、暗部无死黑、无明显偏灰或色域错位。
-- [ ] **声音与同步**：连续试听开头、中段重拍与结尾，确认人声/配乐响度舒适、无爆音破音且音画卡点准确。
-- [ ] **发布与授权**：确认字幕/封面安全区无遮挡，涉及的音频、模型、贴图与字体素材已按要求署名或获权。
+{audio_check}- [ ] **发布与授权**：确认字幕/封面安全区无遮挡，涉及的音频、模型、贴图与字体素材已按要求署名或获权。
 """
+
+
+@dataclass
+class Job:
+    path: Path
+    source: Path | None = None
+    out: Path | None = None
+    problem: str | None = None
 
 
 @dataclass
@@ -388,7 +400,8 @@ def specifications(video, audios, media, timing, args, packet_bytes):
         Row('像素格式', PASS if video.get('pix_fmt') else WARN, video.get('pix_fmt', '未知'), '网页及移动端最通用为 yuv420p。'),
         Row('BT.709 标记', FAIL if wrong_color else WARN if incomplete_color else PASS,
             f'{conversion}，范围 {video.get("color_range", "未标注")}', '核对矩阵、原色和传递特性，避免平台播放偏色。'),
-        Row('音频轨', PASS if audios else FAIL, f'{len(audios)} 条' if audios else '无', '有声交付需包含可核验音轨。'),
+        Row('音频轨', PASS if audios or args.allow_no_audio else FAIL, f'{len(audios)} 条' if audios else '无',
+            '--allow-no-audio 已允许无音轨交付。' if not audios and args.allow_no_audio else '有声交付需包含可核验音轨。'),
     ]
     for audio in audios:
         hz = audio.get('sample_rate', '未知')
@@ -488,10 +501,14 @@ def extract_evidence(executable, source, video, timing, motion, args, directory)
     return keys, ''.join(notes)
 
 
-def write_report(directory, source, video, audio, timing, groups, keys, evidence_note, include_checklist=True):
+def write_report(directory, source, video, audio, timing, groups, keys, evidence_note, include_checklist=True,
+                 batch=False):
     times = timing.times
     all_rows = [row for _, rows in groups for row in rows]
     counts = {status: sum(row.status == status for row in all_rows) for status in (PASS, WARN, FAIL)}
+    skipped = sum(row.status == SKIP for row in all_rows)
+    if skipped:
+        counts[SKIP] = skipped
     track = f'主视频轨 #{video["index"]}，{len(times)} 帧'
     if audio:
         track += f'，主音轨 #{audio["index"]}'
@@ -509,8 +526,14 @@ def write_report(directory, source, video, audio, timing, groups, keys, evidence
     lines.extend(f'- [{label}]({filename}) · {timecode(times[frame])} · F{frame}' for label, filename, frame in keys)
     lines.extend(['', '时间码以主视频首帧为零点。需要排查特定时刻时可用 `--keyframe 秒` 追加导出。'])
     if include_checklist:
-        lines.extend(['', '## 人工检查清单', '', MANUAL])
-    (directory / 'qc_report.md').write_text('\n'.join(lines), encoding='utf-8')
+        lines.extend(['', '## 人工检查清单', '', MANUAL.format(audio_check='' if skipped and not audio else AUDIO_CHECK)])
+    report = directory / 'qc_report.md'
+    content = '\n'.join(lines)
+    if batch:
+        body = content.encode('utf-8')
+        report.write_bytes(page_marker(source_token(source), body) + body)
+    else:
+        report.write_text(content, encoding='utf-8')
     return counts
 
 
@@ -544,8 +567,9 @@ def negative_db(value):
 
 def parse_options():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('video', type=Path, help='待检本地视频')
-    parser.add_argument('--out', type=Path, help='输出目录，默认视频旁的 <视频名>_qc')
+    parser.add_argument('video', nargs='+', type=Path, help='一个或多个待检本地视频')
+    parser.add_argument('--out', type=Path, help='输出目录，默认在视频旁。批量时为每个视频创建独立子目录')
+    parser.add_argument('--allow-no-audio', action='store_true', help='允许无音轨样片。有音轨时照常检查整轨静音等问题')
     parser.add_argument('--target', type=resolution_spec, help='目标交付尺寸（如 1080x1920、1920x1080、3840x2160），省略时按横竖屏默认')
     parser.add_argument('--fps', type=int, choices=[24, 25, 30, 50, 60], help='指定恒定交付帧率')
     parser.add_argument('--frames', type=int, choices=range(16, 25), default=20, metavar='16..24', help='接触表格数（默认 20）')
@@ -557,59 +581,190 @@ def parse_options():
     parser.add_argument('--silence-db', type=negative_db, default=-50, help='静音阈值 dBFS（默认 -50）')
     parser.add_argument('--silence-warn', type=seconds, default=0.1, help='首尾静音提醒阈值秒数（默认 0.1）')
     parser.add_argument('--no-checklist', action='store_true', help='报告末尾不附加人工复核清单')
-    return parser.parse_args()
+    return parser.parse_intermixed_args()
+
+
+def source_token(source):
+    # 所在路径和扩展名都参与区分，倒序重跑或增减批次成员时不会对调目录。
+    return hashlib.sha256(os.path.normcase(str(source)).encode('utf-8', 'surrogatepass')).hexdigest()[:12]
+
+
+def output_directory(source, output, batch, protected):
+    if not batch:
+        return output.resolve() if output else source.with_name(f'{source.stem}_qc').resolve()
+    token = source_token(source)
+    parent = output.resolve() if output else source.parent
+    for number in count(1):
+        suffix = '' if number == 1 else f'_{number}'
+        directory = parent / f'{source.name[:80]}_{token}_qc{suffix}'
+        if directory.resolve() != directory:
+            raise RuntimeError(f'批量输出子目录指向其他位置：{directory}')
+        if not directory.exists():
+            return directory
+        if directory.is_dir():
+            report = directory / 'qc_report.md'
+            if not any(directory.iterdir()) or (report.is_file() and page_available(report, token, protected)):
+                return directory
+
+
+def ensure_output_safe(out, protected):
+    if out in protected or any(p in protected and not p.is_dir() for p in out.parents):
+        raise RuntimeError(f'输出目录与输入路径冲突：{out}')
+
+
+def check_one(source, out, args, protected):
+    if not source.is_file():
+        raise RuntimeError('输入路径必须是存在的视频文件。')
+    ensure_output_safe(out, protected)
+    ffmpeg, ffprobe = local_tool('ffmpeg'), local_tool('ffprobe')
+    metadata = probe(ffprobe, source, '-show_streams', '-show_format')
+    streams = metadata.get('streams', [])
+    videos = [s for s in streams if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')]
+    if not videos:
+        raise RuntimeError('输入没有可检查的视频轨。')
+    video = primary(videos)
+    audios = [s for s in streams if s.get('codec_type') == 'audio']
+    audio = primary(audios) if audios else None
+    timing = video_timing(ffprobe, source, video)
+    packet_bytes = 0
+    if not number(video.get('bit_rate')):
+        packets = probe(ffprobe, source, '-select_streams', str(video['index']),
+                        '-show_packets', '-show_entries', 'packet=size').get('packets', [])
+        packet_bytes = sum(int(packet.get('size', 0)) for packet in packets)
+    specs = specifications(video, audios, metadata.get('format', {}), timing, args, packet_bytes)
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.video_qc_', dir=out) as work:
+        directory = Path(work)
+        visual, motion = scan_picture(ffmpeg, source, video, timing, args, directory)
+        if audio:
+            sound, audio_end = scan_audio(ffmpeg, source, audio, args, directory)
+            sound.append(av_timing(video, audio, timing, audio_end))
+        elif args.allow_no_audio:
+            sound = [Row('声音分析', SKIP, '无音轨，已跳过', '--allow-no-audio 下无需检测响度、静音、削波与音画时长差。')]
+        else:
+            sound = [Row('声音分析', WARN, '无音轨，无法测量', '响度、静音、削波与音画时长差均待核验。')]
+        keys, evidence_note = extract_evidence(ffmpeg, source, video, timing, motion, args, directory)
+        groups = [('规格', specs), ('画面', visual), ('声音', sound)]
+        counts = write_report(
+            directory, source, video, audio, timing, groups, keys, evidence_note,
+            include_checklist=not args.no_checklist, batch=len(args.video) > 1,
+        )
+        outputs = [filename for _, filename, _ in keys] + ['contact_sheet.jpg', 'qc_report.md']
+        for filename in outputs:
+            destination = out / filename
+            if destination in protected or destination.resolve() in protected:
+                raise RuntimeError(f'输出文件与输入路径冲突：{destination}')
+        if len(args.video) > 1 and not page_available(out / 'qc_report.md', source_token(source), protected):
+            raise RuntimeError('质检过程中报告发生变动，已保留原文件，请重新运行。')
+        for filename in outputs:
+            (directory / filename).replace(out / filename)
+    print(' · '.join(f'{status} {count}' for status, count in counts.items()))
+    print(out / 'qc_report.md')
+    return 1 if counts[FAIL] else 0
+
+
+def page_marker(owner, body):
+    return f'<!-- video-qc {owner} v1 {hashlib.sha256(body).hexdigest()} -->\n'.encode('ascii')
+
+
+def page_available(path, owner, protected):
+    if path in protected or path.is_symlink():
+        return False
+    if not path.exists():
+        return True
+    if not path.is_file() or path.resolve() in protected:
+        return False
+    # 仅更新本工具为同一来源生成的完整内容，保留勾选记录和手记。
+    try:
+        with path.open('rb') as page:
+            marker = page.readline(128)
+            return (marker.startswith(f'<!-- video-qc {owner} v1 '.encode('ascii'))
+                    and marker == page_marker(owner, page.read()))
+    except OSError:
+        return False
+
+
+def write_batch_index(output, jobs, results, protected, summary):
+    root = output.resolve()
+    ensure_output_safe(root, protected)
+    root.mkdir(parents=True, exist_ok=True)
+    lines = ['# 视频批量质检报告', '', summary, '', '无不通过项的片子仍可能有警告，请打开单片报告复核。', '']
+    for job, code in zip(jobs, results):
+        name = str(job.path).replace('\n', ' ').replace('\r', ' ')
+        fence = '`' * (1 + max((len(run) for run in re.findall(r'`+', name)), default=0))
+        line = f'- **{RESULTS[code]}** · {fence} {name} {fence}'
+        if code != 2:
+            relative = (job.out / 'qc_report.md').relative_to(root).as_posix()
+            line += f' · [打开报告]({quote(relative)})'
+            if not job.out.name.endswith('_qc'):
+                line += ' · 已另存，原目录保留'
+        lines.append(line)
+    body = ('\n'.join(lines) + '\n').encode('utf-8')
+    with TemporaryDirectory(prefix='.video_qc_', dir=root) as work:
+        staged = Path(work) / 'batch_report.md'
+        staged.write_bytes(page_marker('batch', body) + body)
+        for number in count(1):
+            suffix = '' if number == 1 else f'_{number}'
+            destination = root / f'batch_report{suffix}.md'
+            if page_available(destination, 'batch', protected):
+                staged.replace(destination)
+                return destination
 
 
 def main():
     args = parse_options()
-    try:
-        source = args.video.resolve(strict=True)
-        if not source.is_file():
-            raise RuntimeError('输入路径必须是视频文件。')
-        out = args.out.resolve() if args.out else source.with_name(f'{source.stem}_qc')
-        ffmpeg, ffprobe = local_tool('ffmpeg'), local_tool('ffprobe')
-        metadata = probe(ffprobe, source, '-show_streams', '-show_format')
-        streams = metadata.get('streams', [])
-        videos = [s for s in streams if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')]
-        if not videos:
-            raise RuntimeError('输入没有可检查的视频轨。')
-        video = primary(videos)
-        audios = [s for s in streams if s.get('codec_type') == 'audio']
-        audio = primary(audios) if audios else None
-        timing = video_timing(ffprobe, source, video)
-        packet_bytes = 0
-        if not number(video.get('bit_rate')):
-            packets = probe(ffprobe, source, '-select_streams', str(video['index']),
-                            '-show_packets', '-show_entries', 'packet=size').get('packets', [])
-            packet_bytes = sum(int(packet.get('size', 0)) for packet in packets)
-        specs = specifications(video, audios, metadata.get('format', {}), timing, args, packet_bytes)
-        out.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='.video_qc_', dir=out) as work:
-            directory = Path(work)
-            visual, motion = scan_picture(ffmpeg, source, video, timing, args, directory)
-            if audio:
-                sound, audio_end = scan_audio(ffmpeg, source, audio, args, directory)
-                sound.append(av_timing(video, audio, timing, audio_end))
-            else:
-                sound = [Row('声音分析', WARN, '无音轨，无法测量', '响度、静音、削波与音画时长差均待核验。')]
-            keys, evidence_note = extract_evidence(ffmpeg, source, video, timing, motion, args, directory)
-            groups = [('规格', specs), ('画面', visual), ('声音', sound)]
-            counts = write_report(
-                directory, source, video, audio, timing, groups, keys, evidence_note,
-                include_checklist=not args.no_checklist,
-            )
-            outputs = [filename for _, filename, _ in keys] + ['contact_sheet.jpg', 'qc_report.md']
-            for filename in outputs:
-                if (out / filename).resolve() == source:
-                    raise RuntimeError('输出文件与输入视频路径冲突。')
-            for filename in outputs:
-                (directory / filename).replace(out / filename)
-        print(' · '.join(f'{status} {count}' for status, count in counts.items()))
-        print(out / 'qc_report.md')
-        return 1 if counts[FAIL] else 0
-    except (OSError, RuntimeError, ValueError, KeyError) as error:
-        print(f'质检未能完成（{error}）', file=sys.stderr)
-        return 2
+    batch = len(args.video) > 1
+    # 在写第一份报告之前登记所有输入，包括失效链接、缺失路径和不可解码文件。
+    protected = set()
+    jobs = [Job(path) for path in args.video]
+    for job in jobs:
+        try:
+            protected.add(job.path.absolute())
+            protected.add(job.path.parent.resolve() / job.path.name)
+            job.source = job.path.resolve()
+            protected.add(job.source)
+        except (OSError, RuntimeError, ValueError) as error:
+            job.problem = str(error)
+
+    owners = {}
+    for job in jobs:
+        if job.problem is not None:
+            continue
+        try:
+            job.out = output_directory(job.source, args.out, batch, protected)
+            owners.setdefault(job.out, set()).add(job.source)
+        except (OSError, RuntimeError, ValueError) as error:
+            job.problem = str(error)
+
+    results = []
+    for index, job in enumerate(jobs, 1):
+        try:
+            if job.problem is not None:
+                raise RuntimeError(job.problem)
+            if len(owners[job.out]) > 1:
+                raise RuntimeError(f'多个输入的输出目录冲突：{job.out}')
+            code = check_one(job.source, job.out, args, protected)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            print(f'质检未能完成：{job.path}（{error}）', file=sys.stderr)
+            code = 2
+        results.append(code)
+        if batch:
+            print(f'[{index}/{len(jobs)}] {RESULTS[code]} · {job.path}', flush=True)
+    if batch:
+        totals = (f'批量汇总：无不通过项 {results.count(0)} · 存在不通过项 {results.count(1)} · '
+                  f'执行失败 {results.count(2)}')
+        summary = f'{totals} · 退出码 {max(results)}'
+        if args.out:
+            try:
+                index_path = write_batch_index(args.out, jobs, results, protected, summary)
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f'{totals} · 退出码 2')
+                print(f'批量汇总写入失败：{error}', file=sys.stderr)
+                return 2
+        print(summary)
+        if args.out:
+            print(index_path)
+    return max(results)
 
 
 if __name__ == '__main__':

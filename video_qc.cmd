@@ -31,6 +31,6 @@ echo Or set VIDEO_QC_PYTHON to a Python executable that has numpy and Pillow ins
 exit /b 2
 
 :usage
-echo Drag one video file onto video_qc.cmd, or run:
-echo   video_qc.cmd VIDEO [OPTIONS]
+echo Drag one or more video files onto video_qc.cmd, or run:
+echo   video_qc.cmd VIDEO [VIDEO ...] [--allow-no-audio] [OPTIONS]
 exit /b 2
