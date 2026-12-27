@@ -81,6 +81,8 @@ python video_qc.py demo.mp4 --keyframe 2.5 --keyframe 8.2
 
 ### 退出码（方便接入批处理 / CI 流水线）
 
+Windows 下可将 `VIDEO_QC_PYTHON` 设为指定 Python 解释器的完整路径。启动脚本会返回与 Python 命令相同的退出码。
+
 - `0`：全部通过（或仅有需人工复核的警告）
 - `1`：存在不通过项（如首帧黑屏、尺寸/帧率不符、无音轨、整轨静音等）
 - `2`：参数错误或执行失败
