@@ -3,12 +3,7 @@ setlocal DisableDelayedExpansion
 chcp 65001 >nul
 if "%~1"=="" goto usage
 
-if defined VIDEO_QC_PYTHON (
-    if exist "%VIDEO_QC_PYTHON%" (
-        "%VIDEO_QC_PYTHON%" -B -X utf8 "%~dp0video_qc.py" %*
-        exit /b %errorlevel%
-    )
-)
+if defined VIDEO_QC_PYTHON if exist "%VIDEO_QC_PYTHON%" goto configured
 
 where py >nul 2>&1
 if errorlevel 1 goto check_python
@@ -23,6 +18,10 @@ if errorlevel 1 goto missing_python
 python -B -c "import numpy, PIL" >nul 2>&1
 if errorlevel 1 goto missing_python
 python -B -X utf8 "%~dp0video_qc.py" %*
+exit /b %errorlevel%
+
+:configured
+"%VIDEO_QC_PYTHON%" -B -X utf8 "%~dp0video_qc.py" %*
 exit /b %errorlevel%
 
 :missing_python
