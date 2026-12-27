@@ -1,5 +1,6 @@
 """Exercise the CLI with synthetic pictures, silence and non-musical noise."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -63,6 +64,78 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn("无法测量", report)
         self.assertTrue((out / "contact_sheet.jpg").is_file())
         self.assertFalse((out / "batch_report.md").exists())
+
+    def test_single_same_stem_and_checked_notes_keep_distinct_stable_reports(self):
+        mp4, mov = self.root / "单片 同名.mp4", self.root / "单片 同名.mov"
+        shutil.copyfile(self.preview, mp4)
+        shutil.copyfile(self.noise, mov)
+
+        def run(path, *args):
+            result = self.check(0, path, "--allow-no-audio", *args)
+            report = Path(result.stdout.splitlines()[-1])
+            self.assertIn(path.name, report.read_text(encoding="utf-8"))
+            if report.parent.name != "单片 同名_qc":
+                self.assertIn("已保留原目录", result.stdout)
+            return report
+
+        first = run(mp4)
+        self.assertEqual(first.parent, self.root / "单片 同名_qc")
+        before = first.read_bytes()
+        second = run(mov)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.read_bytes(), before)
+        notes = second.read_bytes().replace(b"- [ ]", b"- [x]", 1)
+        self.assertIn(b"- [x]", notes)
+        second.write_bytes(notes)
+        third = run(mov)
+        self.assertEqual(len({first, second, third}), 3)
+        self.assertEqual(third, run(mov, "--no-checklist"))
+        self.assertNotIn("人工检查清单", third.read_text(encoding="utf-8"))
+        self.assertEqual(first, run(mp4))
+        self.assertEqual(second.read_bytes(), notes)
+
+    def test_single_default_preserves_nonempty_and_legacy_locations_unless_explicit(self):
+        source = self.root / "旧版.mp4"
+        shutil.copyfile(self.preview, source)
+        default = self.root / "旧版_qc"
+        default.mkdir()
+        sheet = default / "contact_sheet.jpg"
+        sheet.write_bytes(b"original picture")
+        result = self.check(0, source, "--allow-no-audio")
+        first = Path(result.stdout.splitlines()[-1])
+        self.assertNotEqual(first.parent, default)
+        self.assertFalse((default / "qc_report.md").exists())
+        legacy = first.read_bytes().partition(b"\n")[2]
+        self.assertTrue(legacy.startswith("# 视频质检报告".encode("utf-8")))
+        first.write_bytes(legacy)
+        result = self.check(0, source, "--allow-no-audio")
+        second = Path(result.stdout.splitlines()[-1])
+        self.assertNotIn(second.parent, {first.parent, default})
+        self.assertEqual(first.read_bytes(), legacy)
+        self.assertEqual(sheet.read_bytes(), b"original picture")
+        result = self.check(0, source, "--allow-no-audio", "--out", first.parent, "--no-checklist")
+        self.assertEqual(Path(result.stdout.splitlines()[-1]), first)
+        self.assertNotIn("人工检查清单", first.read_text(encoding="utf-8"))
+        self.assertNotIn("已保留原目录", result.stdout)
+
+    def test_parallel_single_inputs_with_one_stem_keep_every_report(self):
+        folder = self.root / "同时检查"
+        folder.mkdir()
+        clips = [folder / ("成片" + ext) for ext in (".mp4", ".mov", ".mkv", ".mpg")]
+        for clip in clips:
+            shutil.copyfile(self.preview, clip)
+
+        def run(clip):
+            result = self.check(0, clip, "--allow-no-audio", *(["--keyframe", "0.10"] * 4))
+            return Path(result.stdout.splitlines()[-1])
+
+        with ThreadPoolExecutor(max_workers=len(clips)) as pool:
+            pages = list(pool.map(run, clips))
+        self.assertEqual(len(set(pages)), len(clips))
+        for clip, page in zip(clips, pages):
+            self.assertIn(clip.name, page.read_text(encoding="utf-8"))
+            self.assertTrue(page.with_name("contact_sheet.jpg").is_file())
+        self.assertFalse(list(folder.rglob(".video-qc-writing")))
 
     def test_same_names_reverse_order_and_no_audio_limits(self):
         out = self.root / "重名"
@@ -190,6 +263,28 @@ class BatchTests(unittest.TestCase):
         missing = self.root / "missing-input.mp4"
         self.check(2, self.preview, missing, "--out", missing)
         self.assertFalse(missing.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher")
+    def test_drop_preserves_multiple_paths_and_status(self):
+        launcher = SCRIPT.with_name("video_qc_drop.cmd")
+        clip = self.root / "中文 & 样片^!.mp4"
+        shutil.copyfile(self.preview, clip)
+        env = {**os.environ, "VIDEO_QC_PYTHON": sys.executable}
+        for args, expected in [([], 2), ([self.bad, clip], 2),
+                               ([clip, "--target", "160x90", "--allow-no-audio"], 0)]:
+            result = subprocess.run([launcher, *args], input=b"\r\n", capture_output=True,
+                                    cwd=self.root, env=env, timeout=30)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            self.assertIn(f"Exit code {expected}".encode(), result.stdout)
+            if args:
+                self.assertIn(b"qc_report.md", result.stdout)
+        self.assertEqual(clip.read_bytes(), self.preview.read_bytes())
+        detached = self.root / launcher.name
+        shutil.copyfile(launcher, detached)
+        result = subprocess.run([detached, clip], input=b"\r\n", capture_output=True,
+                                cwd=self.root, env=env, timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"shortcut", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_multi_drag(self):

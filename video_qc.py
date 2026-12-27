@@ -4,6 +4,7 @@
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -502,7 +503,7 @@ def extract_evidence(executable, source, video, timing, motion, args, directory)
 
 
 def write_report(directory, source, video, audio, timing, groups, keys, evidence_note, include_checklist=True,
-                 batch=False):
+                 marked=False):
     times = timing.times
     all_rows = [row for _, rows in groups for row in rows]
     counts = {status: sum(row.status == status for row in all_rows) for status in (PASS, WARN, FAIL)}
@@ -529,7 +530,7 @@ def write_report(directory, source, video, audio, timing, groups, keys, evidence
         lines.extend(['', '## 人工检查清单', '', MANUAL.format(audio_check='' if skipped and not audio else AUDIO_CHECK)])
     report = directory / 'qc_report.md'
     content = '\n'.join(lines)
-    if batch:
+    if marked:
         body = content.encode('utf-8')
         report.write_bytes(page_marker(source_token(source), body) + body)
     else:
@@ -589,22 +590,34 @@ def source_token(source):
     return hashlib.sha256(os.path.normcase(str(source)).encode('utf-8', 'surrogatepass')).hexdigest()[:12]
 
 
+WRITING = '.video-qc-writing'
+
+
+def reusable_directory(directory, token, protected, reservation=None):
+    report = directory / 'qc_report.md'
+    return (not any(entry != reservation for entry in directory.iterdir())
+            or (report.is_file() and page_available(report, token, protected)))
+
+
 def output_directory(source, output, batch, protected):
-    if not batch:
-        return output.resolve() if output else source.with_name(f'{source.stem}_qc').resolve()
+    if not batch and output:
+        return output.resolve()
     token = source_token(source)
     parent = output.resolve() if output else source.parent
-    for number in count(1):
-        suffix = '' if number == 1 else f'_{number}'
-        directory = parent / f'{source.name[:80]}_{token}_qc{suffix}'
+    # 默认单片先尝试原目录，冲突时按完整源路径区分，避免与批量目录混用。
+    name = f'{source.name[:80]}_{token}_qc' if batch else f'{source.name[:80]}_qc_{token}'
+    for number in count(1 if batch else 0):
+        suffix = f'_{number}' if number > 1 else ''
+        directory = parent / (f'{name}{suffix}' if number else f'{source.stem}_qc')
         if directory.resolve() != directory:
+            if not batch:
+                continue
             raise RuntimeError(f'批量输出子目录指向其他位置：{directory}')
         if not directory.exists():
             return directory
-        if directory.is_dir():
-            report = directory / 'qc_report.md'
-            if not any(directory.iterdir()) or (report.is_file() and page_available(report, token, protected)):
-                return directory
+        if (directory.is_dir() and not os.path.lexists(directory / WRITING)
+                and reusable_directory(directory, token, protected)):
+            return directory
 
 
 def ensure_output_safe(out, protected):
@@ -612,10 +625,41 @@ def ensure_output_safe(out, protected):
         raise RuntimeError(f'输出目录与输入路径冲突：{out}')
 
 
-def check_one(source, out, args, protected):
+@contextmanager
+def reserve_output(job, args, protected):
+    batch = len(args.video) > 1
+    if not batch and args.out:
+        job.out.mkdir(parents=True, exist_ok=True)
+        yield job.out
+        return
+    # 多个窗口可能在探测视频时选中同一空目录。独占后复核，直到最后一份报告落盘。
+    token = source_token(job.source)
+    while True:
+        out = job.out
+        ensure_output_safe(out, protected)
+        out.mkdir(parents=True, exist_ok=True)
+        reservation = out / WRITING
+        if reservation in protected:
+            raise RuntimeError(f'输出位置与输入路径冲突：{reservation}')
+        try:
+            reservation.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            try:
+                if reusable_directory(out, token, protected, reservation):
+                    yield out
+                    return
+            finally:
+                reservation.rmdir()
+        job.out = output_directory(job.source, args.out, batch, protected)
+
+
+def check_one(job, args, protected):
+    source = job.source
     if not source.is_file():
         raise RuntimeError('输入路径必须是存在的视频文件。')
-    ensure_output_safe(out, protected)
+    ensure_output_safe(job.out, protected)
     ffmpeg, ffprobe = local_tool('ffmpeg'), local_tool('ffprobe')
     metadata = probe(ffprobe, source, '-show_streams', '-show_format')
     streams = metadata.get('streams', [])
@@ -632,8 +676,7 @@ def check_one(source, out, args, protected):
                         '-show_packets', '-show_entries', 'packet=size').get('packets', [])
         packet_bytes = sum(int(packet.get('size', 0)) for packet in packets)
     specs = specifications(video, audios, metadata.get('format', {}), timing, args, packet_bytes)
-    out.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix='.video_qc_', dir=out) as work:
+    with reserve_output(job, args, protected) as out, TemporaryDirectory(prefix='.video_qc_', dir=out) as work:
         directory = Path(work)
         visual, motion = scan_picture(ffmpeg, source, video, timing, args, directory)
         if audio:
@@ -645,20 +688,23 @@ def check_one(source, out, args, protected):
             sound = [Row('声音分析', WARN, '无音轨，无法测量', '响度、静音、削波与音画时长差均待核验。')]
         keys, evidence_note = extract_evidence(ffmpeg, source, video, timing, motion, args, directory)
         groups = [('规格', specs), ('画面', visual), ('声音', sound)]
+        protect_report = len(args.video) > 1 or args.out is None
         counts = write_report(
             directory, source, video, audio, timing, groups, keys, evidence_note,
-            include_checklist=not args.no_checklist, batch=len(args.video) > 1,
+            include_checklist=not args.no_checklist, marked=protect_report,
         )
         outputs = [filename for _, filename, _ in keys] + ['contact_sheet.jpg', 'qc_report.md']
         for filename in outputs:
             destination = out / filename
             if destination in protected or destination.resolve() in protected:
                 raise RuntimeError(f'输出文件与输入路径冲突：{destination}')
-        if len(args.video) > 1 and not page_available(out / 'qc_report.md', source_token(source), protected):
+        if protect_report and not page_available(out / 'qc_report.md', source_token(source), protected):
             raise RuntimeError('质检过程中报告发生变动，已保留原文件，请重新运行。')
         for filename in outputs:
             (directory / filename).replace(out / filename)
     print(' · '.join(f'{status} {count}' for status, count in counts.items()))
+    if len(args.video) == 1 and args.out is None and out.name != f'{source.stem}_qc':
+        print('默认位置已有其他内容，已保留原目录。本次报告另存到以下位置。')
     print(out / 'qc_report.md')
     return 1 if counts[FAIL] else 0
 
@@ -743,7 +789,7 @@ def main():
                 raise RuntimeError(job.problem)
             if len(owners[job.out]) > 1:
                 raise RuntimeError(f'多个输入的输出目录冲突：{job.out}')
-            code = check_one(job.source, job.out, args, protected)
+            code = check_one(job, args, protected)
         except (OSError, RuntimeError, ValueError, KeyError) as error:
             print(f'质检未能完成：{job.path}（{error}）', file=sys.stderr)
             code = 2
